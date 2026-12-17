@@ -129,8 +129,8 @@ Wants=network-online.target
 Type=simple
 User=${RUN_USER}
 Group=${RUN_GROUP}
-WorkingDirectory=\"${PROJECT_DIR}\"
-ExecStart=\"${PYTHON}\" \"${PROJECT_DIR}/indexTelegram.py\"
+WorkingDirectory=${PROJECT_DIR}
+ExecStart=${PYTHON} ${PROJECT_DIR}/indexTelegram.py
 Environment=PYTHONUNBUFFERED=1
 Environment=TZ=Asia/Tomsk
 Restart=always
