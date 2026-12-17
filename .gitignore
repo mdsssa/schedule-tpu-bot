@@ -8,6 +8,7 @@ __pycache__/
 # Ignore environment variable files
 .env
 info.db
+log.txt
 
 # Distribution / packaging
 .Python
@@ -208,3 +209,5 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+info.db

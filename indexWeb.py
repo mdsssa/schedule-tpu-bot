@@ -1,342 +1,502 @@
-from selenium import common
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from time import sleep
-from schoolsXpathes import findSchoolXPatch
+"""Форматирование расписания и отрисовка недельной картинки."""
+
+from __future__ import annotations
+
 import datetime
-from dbmanager import *
-from selenium.webdriver.chrome.options import Options
-import traceback
-import sys
-import psutil, os, signal
-from PIL import Image, ImageDraw, ImageFont
-import textwrap
+import logging
 import os
-import telebot
+from typing import Iterable
 
-def get_pairs_without_deleted(id , data , fullWeek = False):
-    try:
-        types_ = ['(ПР)', '(А)' , '(ЛК)' , "(КТ)" , "(КС)"]
-        deleted_lect = get_deleted_lectures(id)
-        print(deleted_lect)
-        if fullWeek:
-            for i , row in enumerate(data):
-                for j  , element in enumerate(row):
-                    lecture_data = element.split('\n')
-                    lecture = lecture_data[0]
-                    if True in [True if i == lecture_data[0] else False for i in types_]:
-                        lecture = f'{lecture_data[1]} {lecture_data[0]}'
-                    if lecture in deleted_lect:
-                        data[i][j] = 'Вы удалили данный предмет. '
+from PIL import Image, ImageDraw, ImageFont
+
+from dbmanager import (
+    get_all_friends,
+    get_deleted_lectures,
+    get_graduated_groups,
+    getUserInfo,
+    get_users,
+    is_graduated_group,
+    updateFriendCourse,
+    updateUserCourse,
+)
+from tpu_schedule import (
+    GroupNotFoundError,
+    Pair,
+    ScheduleUnavailableError,
+    TpuScheduleError,
+    WEEKDAYS_RU_TITLE,
+    get_client,
+    normalize_group,
+    normalize_school,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+DAYS_OF_WEEK = list(WEEKDAYS_RU_TITLE[:6])
+SHORT_DAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб")
+WATERMARK = "©TELEGRAM @schedule_tpu_bot "
+
+UNAVAILABLE_MESSAGE = (
+    "К сожалению , сейчас невозможно получить информацию с сайта ТПУ😰\n"
+    "Эта ошибка обычно единичная и больше не повторяется , "
+    "попробуйте еще раз!"
+)
+INVALID_USER_MESSAGE = (
+    "Вы ввели неправильные данные при регистрации. "
+    "Свои данные вы можете просмотреть командой /profile , "
+    "или пройти повторную регистрацию командой /registration"
+)
+INVALID_FRIEND_MESSAGE = (
+    "Вы ввели неправильные данные при регистрации друга!\n"
+    "Попробуйте добавить его заново во вкладке «Друзья»"
+)
+NO_PROFILE_MESSAGE = (
+    "У вас нет профиля , пройдите регистрацию коммандой /registration."
+)
+GRADUATED_GROUP_MESSAGE = (
+    "Эта группа отмечена как выпускная. Расписание для неё больше не "
+    "формируется, профиль и данные сохранены."
+)
+
+
+def _deleted_names(user_id: int) -> set[str]:
+    rows = get_deleted_lectures(user_id) or []
+    return {str(row[0]) for row in rows if row and row[0]}
+
+
+def _lesson_name(lesson: str) -> str:
+    return lesson.splitlines()[0].strip() if lesson else ""
+
+
+def _apply_deleted(lesson: str, deleted: set[str]) -> str:
+    if not lesson or not deleted:
+        return lesson
+    name = _lesson_name(lesson)
+    for removed in deleted:
+        if name == removed or name in removed or removed in name:
+            return "Вы удалили данный предмет."
+    return lesson
+
+
+def _has_lesson(pairs: list[Pair], start: int, end: int) -> bool:
+    start = max(0, start)
+    end = min(len(pairs), end)
+    return any(pair.lesson for pair in pairs[start:end])
+
+
+def format_day(
+    day,
+    speciality: str,
+    deleted_names: Iterable[str] | None = None,
+) -> str:
+    """Текст расписания на день в прежнем формате бота."""
+    weekday = WEEKDAYS_RU_TITLE[day.date.weekday()]
+    header = f"Специальность : {speciality}."
+
+    if day.holiday:
+        holiday = (day.holiday_text or "Нерабочий день").strip()
+        if not holiday.endswith("!"):
+            holiday += "!"
+        return f"{header}\n{weekday}\n{holiday}\nОтдыхай😴"
+
+    deleted = set(deleted_names or ())
+    pairs = [
+        Pair(pair.time, _apply_deleted(pair.lesson, deleted))
+        for pair in day.pairs
+    ]
+    result = [header, weekday]
+
+    for index, pair in enumerate(pairs):
+        number = index + 1
+        time_text = pair.time.replace("\n", "-")
+        lesson = pair.lesson
+
+        if not lesson and _has_lesson(pairs, index - 6, index) and _has_lesson(
+            pairs, index + 1, index + 7
+        ):
+            result.append(f"{number}.{time_text} - Окно")
+        elif lesson:
+            result.append(f"{number}. {time_text} - {lesson}")
         else:
-            for j, element in enumerate(data):
-                lecture_data = element[1].split('\n')
-                lecture = lecture_data[0]
-                if True in [True if i == lecture_data[0] else False for i in types_]:
-                    lecture = f'{lecture_data[1]} {lecture_data[0]}'
-                print("что", lecture)
-                for i in deleted_lect:
-                    print(f'ничо {i}')
-                    if lecture in i:
-                        data[j] = 'Вы удалили данный предмет.'
-        return data
-    except Exception as e:
-        exc_type, exc_value, exc_traceback = sys.exc_info()
-        tb_list = traceback.extract_tb(exc_traceback)
-        last_frame = tb_list[-1]
-        file_name = last_frame.filename
-        line_number = last_frame.lineno
-        function_name = last_frame.name
-        message = f'У пользователя {id} произошла ошибка :  {e}'
-        message = f'{message}\nОшибка {exc_type.__name__}\nНа строке {line_number} ,в функции {function_name} файла {file_name} '
-        print(message)
-def get_schedule_week(title, schedule_data):
-    WIDTH, HEIGHT = 2400, 1500
-    BG_COLOR = (0, 0, 0)
-    TEXT_COLOR = (255, 255, 255)
-    GRID_COLOR = (90, 90, 90)
-    TITLE = title
-    WATERMARK = "©TELEGRAM @schedule_tpu_bot "
-    CELL_FONT_SIZE = 18
-    MIN_ROW_HEIGHT = 90
-    img = Image.new('RGB', (WIDTH, HEIGHT), BG_COLOR)
-    draw = ImageDraw.Draw(img)
-    def get_font(size):
-        candidates = [
-            "/System/Library/Fonts/Arial.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "C:/Windows/Fonts/arial.ttf",
-            "DejaVuSans.ttf",
-            "arial.ttf"
-        ]
-        for path in candidates:
-            if os.path.exists(path):
-                try:
-                    font = ImageFont.truetype(path, size)
-                    # Проверка: поддерживает ли кириллицу
-                    if draw.textbbox((0, 0), "Тест", font=font)[2] > 10:
-                        return font
-                except:
-                    continue
-        # Fallback
-        print("Используется fallback шрифт (без кириллицы)")
-        return ImageFont.load_default(size=size)
+            result.append("")
+        result.append("")
 
-    title_font = get_font(68)
-    cell_font = get_font(CELL_FONT_SIZE)
-    watermark_font = get_font(30)
+    return "\n".join(result)
 
-    # === РАЗМЕРЫ ===
-    margin = 140
-    table_top = 220
-    table_width = WIDTH - 2 * margin
-    cols = len(schedule_data[0])
-    cell_width = table_width // cols
-    line_height = draw.textbbox((0, 0), "А", font=cell_font)[3] - draw.textbbox((0, 0), "А", font=cell_font)[1] + 5
-    padding = 22
 
-    # === ВЫЧИСЛЯЕМ ВЫСОТУ СТРОК ===
-    row_heights = []
-    for i in range(len(schedule_data)):
-        max_lines = 1
-        for j in range(cols):
-            text = schedule_data[i][j].strip()
-            if not text: continue
-            lines = text.split('\n')
-            count = 0
-            for line in lines:
-                if draw.textbbox((0, 0), line, font=cell_font)[2] > cell_width - 2 * padding:
-                    wrapped = textwrap.wrap(line, width=int((cell_width - 2 * padding) / (CELL_FONT_SIZE * 0.52)))
-                    count += len(wrapped)
-                else:
-                    count += 1
-            max_lines = max(max_lines, count)
-        height = max(MIN_ROW_HEIGHT, max_lines * line_height + 2 * padding)
-        row_heights.append(height)
-    title_bbox = draw.textbbox((0, 0), TITLE, font=title_font)
-    title_w = title_bbox[2] - title_bbox[0]
-    draw.text(((WIDTH - title_w) // 2, 80), TITLE, font=title_font, fill=TEXT_COLOR)
-    y = table_top
-    for i, row_h in enumerate(row_heights):
-        for j in range(cols):
-            x1 = margin + j * cell_width
-            y1 = y
-            x2 = x1 + cell_width
-            y2 = y + row_h
-            draw.rectangle([x1, y1, x2, y2], outline=GRID_COLOR, width=1)
-            text = schedule_data[i][j].strip()
-            if not text:
-                continue
-            lines = text.split('\n')
-            wrapped = []
-            for line in lines:
-                if draw.textbbox((0, 0), line, font=cell_font)[2] > cell_width - 2 * padding:
-                    wrapped.extend(textwrap.wrap(line, width=int((cell_width - 2 * padding) / (CELL_FONT_SIZE * 0.52))))
-                else:
-                    wrapped.append(line)
-            total_h = len(wrapped) * line_height
-            start_y = y1 + (row_h - total_h) // 2
+def week_to_rows(week) -> list[list[str]]:
+    """Сырые строки недели: время + шесть дней (для админских функций)."""
+    max_rows = max((len(day.pairs) for day in week.days), default=0)
+    rows: list[list[str]] = []
+    for row_index in range(max_rows):
+        time_text = ""
+        for day in week.days:
+            if row_index < len(day.pairs) and day.pairs[row_index].time:
+                time_text = day.pairs[row_index].time
+                break
 
-            for line in wrapped:
-                bbox = draw.textbbox((0, 0), line, font=cell_font)
-                w = bbox[2] - bbox[0]
-                draw.text((x1 + (cell_width - w) // 2, start_y), line, font=cell_font, fill=TEXT_COLOR)
-                start_y += line_height
+        row = [time_text]
+        for day in week.days:
+            lesson = day.pairs[row_index].lesson if row_index < len(day.pairs) else ""
+            if day.holiday and row_index > 0 and day.holiday_text in lesson:
+                lesson = ""
+            row.append(lesson)
+        rows.append(row)
+    return rows
 
-        y += row_h
-    wm_bbox = draw.textbbox((0, 0), WATERMARK, font=watermark_font)
-    wm_w = wm_bbox[2] - wm_bbox[0]
-    wm_h = wm_bbox[3] - wm_bbox[1]
-    draw.text((WIDTH - wm_w - 50, HEIGHT - wm_h - 40), WATERMARK, font=watermark_font, fill=(140, 140, 140))
-    sleep(0.77)
-    return img
 
-def kill_chrome_processes():
-    for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
-        try:
+def week_to_image_rows(week) -> list[list[str]]:
+    """Строки недели с заголовком дней для картинки."""
+    header = ["Время"] + [
+        f"{SHORT_DAYS[index]}\n{day.date:%d.%m}"
+        for index, day in enumerate(week.days)
+    ]
+    return [header] + week_to_rows(week)
 
-            name = proc.info['name']
-            if name in ('chrome', 'chromedriver' , 'chrome_crashpad'):
-                cmdline = proc.info['cmdline']
-                if cmdline and ('--headless' in ' '.join(cmdline) or 'chromedriver' in name.lower()):
-                    print(f"process killed: {name} (PID: {proc.info['pid']})")
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except psutil.TimeoutExpired:
-                        proc.kill()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-def send_to_logger(e):
-    pass
-daysOfWeek = ['Понедельник' , "Вторник" , "Среда" , "Четверг" , "Пятница" , 'Суббота' , "Понедельник"]
 
-def getSpecificDay(data , dayIndex = 0):
-    try:
-        returnData = []
-        for index in range(len(data)):
-            time = data[index][0]
-            lesson = data[index][dayIndex + 1]
-            returnData.append([time , lesson])
-        return returnData
-    except Exception as e:
-        print(e)
-def isNextPairs(index , element):
-        for i in range(6):
-            try:
-                if element[index + i][1] != '':
-                    return True
-            except Exception as e:
-                pass
-        return False
-def checkForHolydays(data):
-    try:
-        holyday = False
-        day = 0
-        for i , hour in enumerate(data):
-            for j , subj in enumerate(hour):
-                if "нерабочий" in subj.lower():
-                    holyday = True
-                    day = j
-            if holyday:
-                try:
-                    data[i+1].insert(day , '')
-                except Exception as e:
-                    pass
-
-    except Exception as e:
-        pass
-    return data
-def isBackPairs(index , element):
-        for i in range(6):
-            try:
-                if element[index - i][1] != '' and index - i >= 0:
-                    return True
-            except Exception as e:
-                pass
-        return False
-
-def get_driver():
-
-    chrome_options = Options()
-    chrome_options.add_argument('--headless=new')
-    chrome_options.add_argument('--no-sandbox')
-    # chrome_options.add_argument('--disable-dev-shm-usage')
-    chrome_options.add_argument('--disable-gpu')
-
-    chrome_options.add_argument('--disable-crash-reporter')
-    chrome_options.add_argument('--no-crash-upload')
-    chrome_options.add_argument('--no-report-upload')
-    chrome_options.add_argument('--disable-breakpad')
-    chrome_options.add_argument('--disable-features=CrashReporting')
-    chrome_options.add_argument('--disable-logging')
-
-    chrome_options.add_argument('--no-zygote')
-    chrome_options.add_argument('--single-process')
-    chrome_options.add_argument('--disable-background-timer-throttling')
-
-    driver = webdriver.Chrome(
-        options=chrome_options
+def _font_candidates() -> tuple[str, ...]:
+    return (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Arial.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "DejaVuSans.ttf",
+        "arial.ttf",
     )
 
-    return driver
-def webside(day_index = 5 , group = "4А52"  , school = 'ИШНПТ' , course = 1 , wId = False , id = None , forFriend = False , optionsOn = None , allweek = False , raw = False , next_week = False):
+
+def _find_font(size: int, draw: ImageDraw.ImageDraw) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for path in _font_candidates():
+        if not os.path.exists(path):
+            continue
+        try:
+            font = ImageFont.truetype(path, size)
+            if draw.textlength("Тест", font=font) > 10:
+                return font
+        except OSError:
+            continue
+    LOGGER.warning("Не найден шрифт с кириллицей, используется встроенный")
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # Pillow < 10.1
+        return ImageFont.load_default()
+
+
+def _wrap_text(
+    text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, max_width: float
+) -> list[str]:
+    """Переносит текст по ширине ячейки, сохраняя исходные переводы строк."""
+    text = str(text or "")
+    lines: list[str] = []
+    for raw_line in text.split("\n"):
+        raw_line = raw_line.rstrip()
+        if not raw_line:
+            lines.append("")
+            continue
+        # textwrap считает символы, а нам нужны пиксели, поэтому переносим вручную.
+        words = raw_line.split(" ")
+        current = ""
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            try:
+                too_wide = font.getlength(candidate) > max_width
+            except AttributeError:
+                too_wide = len(candidate) * 10 > max_width
+            if current and too_wide:
+                lines.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+    return lines or [""]
+
+
+def get_schedule_week(title: str, schedule_data: list[list[str]]) -> Image.Image:
+    """Рисует недельное расписание в прежнем чёрно-белом стиле."""
+    width = 2400
+    min_height = 1500
+    margin = 140
+    table_top = 220
+    bottom_space = 170
+    background = (0, 0, 0)
+    text_color = (255, 255, 255)
+    grid_color = (90, 90, 90)
+    cell_font_size = 18
+    min_row_height = 90
+    padding = 22
+
+    rows = [
+        [str(cell or "") for cell in row] for row in (schedule_data or [])
+    ]
+    if not rows:
+        rows = [[""]]
+    columns = max(len(row) for row in rows)
+    for row in rows:
+        row.extend([""] * (columns - len(row)))
+
+    probe = Image.new("RGB", (1, 1), background)
+    probe_draw = ImageDraw.Draw(probe)
+
+    title_size = 68
+    title_font = _find_font(title_size, probe_draw)
+    title_width = probe_draw.textlength(title, font=title_font)
+    while title_width > width - 2 * margin and title_size > 24:
+        title_size -= 2
+        title_font = _find_font(title_size, probe_draw)
+        title_width = probe_draw.textlength(title, font=title_font)
+
+    cell_font = _find_font(cell_font_size, probe_draw)
+    watermark_font = _find_font(30, probe_draw)
+
+    table_width = width - 2 * margin
+    cell_width = table_width // columns
+    text_limit = cell_width - 2 * padding
+
+    wrapped_rows: list[list[list[str]]] = []
+    row_heights: list[int] = []
+    line_height = (
+        probe_draw.textbbox((0, 0), "А", font=cell_font)[3]
+        - probe_draw.textbbox((0, 0), "А", font=cell_font)[1]
+        + 5
+    )
+
+    for row in rows:
+        wrapped_cells = [
+            _wrap_text(cell.strip(), cell_font, text_limit) for cell in row
+        ]
+        wrapped_rows.append(wrapped_cells)
+        max_lines = max((len(lines) for lines in wrapped_cells), default=1)
+        row_heights.append(
+            max(min_row_height, max_lines * line_height + 2 * padding)
+        )
+
+    height = max(min_height, table_top + sum(row_heights) + bottom_space)
+    image = Image.new("RGB", (width, height), background)
+    draw = ImageDraw.Draw(image)
+
+    draw.text(
+        ((width - title_width) // 2, 80),
+        title,
+        font=title_font,
+        fill=text_color,
+    )
+
+    y = table_top
+    for row_index, row_height in enumerate(row_heights):
+        wrapped_cells = wrapped_rows[row_index]
+        for column in range(columns):
+            x1 = margin + column * cell_width
+            y1 = y
+            x2 = x1 + cell_width
+            y2 = y + row_height
+            draw.rectangle(
+                [x1, y1, x2, y2], outline=grid_color, width=1
+            )
+            lines = wrapped_cells[column]
+            total_height = len(lines) * line_height
+            start_y = y1 + (row_height - total_height) // 2
+            for line in lines:
+                line_width = draw.textlength(line, font=cell_font)
+                draw.text(
+                    (x1 + (cell_width - line_width) // 2, start_y),
+                    line,
+                    font=cell_font,
+                    fill=text_color,
+                )
+                start_y += line_height
+        y += row_height
+
+    watermark_width = draw.textlength(WATERMARK, font=watermark_font)
+    watermark_height = (
+        draw.textbbox((0, 0), WATERMARK, font=watermark_font)[3]
+        - draw.textbbox((0, 0), WATERMARK, font=watermark_font)[1]
+    )
+    draw.text(
+        (width - watermark_width - 50, height - watermark_height - 40),
+        WATERMARK,
+        font=watermark_font,
+        fill=(140, 140, 140),
+    )
+    return image
+
+
+def _target_date(day_index: int, next_week: bool) -> datetime.date:
+    # Старый интерфейс передавал день недели числом. 6 — воскресенье,
+    # 7 — понедельник следующей недели (так работает кнопка «Завтра»).
+    today = datetime.date.today()
+    monday = today - datetime.timedelta(days=today.weekday())
+    return monday + datetime.timedelta(
+        days=int(day_index) + (7 if next_week else 0)
+    )
+
+
+def sync_all_courses() -> dict[str, int]:
+    """Сверяет курсы всех пользователей и друзей с актуальными списками сайта."""
+    client = get_client()
+    graduated = get_graduated_groups()
+    users_by_key: dict[tuple[str, str], dict] = {}
+    friends_by_key: dict[tuple[str, str], dict] = {}
+
+    for user in get_users():
+        user_id, _username, course, school, group, _sub = user
+        key = (normalize_school(school), normalize_group(group))
+        if key in graduated:
+            continue
+        entry = users_by_key.setdefault(
+            key, {"school": school, "group": group, "course": course, "users": []}
+        )
+        entry["users"].append((user_id, course))
+
+    for friend in get_all_friends():
+        owner_id, _name, course, school, group, friend_index = friend
+        key = (normalize_school(school), normalize_group(group))
+        if key in graduated:
+            continue
+        entry = friends_by_key.setdefault(
+            key, {"school": school, "group": group, "course": course, "friends": []}
+        )
+        entry["friends"].append((owner_id, friend_index, course))
+
+    updated_users = 0
+    updated_friends = 0
+    failed = 0
+    for key in set(users_by_key) | set(friends_by_key):
+        sample = users_by_key.get(key) or friends_by_key.get(key)
+        try:
+            info = client.resolve_group(
+                sample["school"], sample["course"], sample["group"]
+            )
+        except TpuScheduleError as exc:
+            LOGGER.warning(
+                "Не удалось определить курс для %s / %s: %s",
+                sample["school"],
+                sample["group"],
+                exc,
+            )
+            failed += 1
+            continue
+
+        for user_id, course in users_by_key.get(key, {}).get("users", []):
+            if int(course) != info.course:
+                updateUserCourse(user_id, info.course)
+                updated_users += 1
+
+        for owner_id, friend_index, course in friends_by_key.get(key, {}).get(
+            "friends", []
+        ):
+            if int(course) != info.course:
+                updateFriendCourse(owner_id, friend_index, info.course)
+                updated_friends += 1
+
+    return {
+        "groups": len(set(users_by_key) | set(friends_by_key)),
+        "failed": failed,
+        "users": updated_users,
+        "friends": updated_friends,
+    }
+
+
+def webside(
+    day_index=5,
+    group="4А52",
+    school="ИШНПТ",
+    course=1,
+    wId=False,
+    id=None,
+    forFriend=False,
+    optionsOn=None,
+    allweek=False,
+    raw=False,
+    next_week=False,
+    friend_owner_id=None,
+    friend_index=None,
+):
+    """Совместимый вход для Telegram-бота.
+
+    Возвращает ``(результат, успех)``. Для ``allweek`` результатом является
+    PIL-картинка, для ``raw`` — список строк недели, иначе текст расписания.
+    ``успех = None`` означает информационное сообщение (например, выпускная
+    группа): его нужно показать, но не логировать как ошибку.
+    """
     try:
         if wId:
-            if id != None:
-                id, username, course, school, group, sub = getUserInfo(id)
-        day_index = 0 if day_index >= 6 else day_index
-        driver = get_driver()
+            if id is None:
+                return NO_PROFILE_MESSAGE, False
+            user = getUserInfo(id)
+            if not user:
+                return NO_PROFILE_MESSAGE, False
+            _, _username, course, school, group, _sub = user
 
-        try:
-            driver.get('https://ro-rasp.tpu.ru/')
-        except Exception as e:
-            print(e)
-            return f"К сожалению , сейчас невозможно получить информацию с сайта ТПУ😰\nЭта ошибка обычно единичная и больше не повторяется , попробуйте еще раз!" , False
-
-        try:
+        course = int(course)
+        if is_graduated_group(school, group):
+            return GRADUATED_GROUP_MESSAGE, None
+        client = get_client()
+        info = client.resolve_group(school, course, group)
+        if wId and id is not None and course != info.course:
             try:
-                group = group.upper()
-            except Exception as e:
-                print(e)
-                pass
-            driver.find_element(By.XPATH , str(findSchoolXPatch(school=school))).click()
-            driver.find_element(By.XPATH, f"//*[contains(text(), '{course} курс')]").click()
-            driver.find_element(By.XPATH, f"//*[contains(text(), '{group}')]").click()
-            speciality = driver.find_element(By.XPATH , '/html/body/div[2]/div/div/div[2]/div[1]/div[2]/div/div[1]/div[2]/ul/li[1]/a').text
-            if next_week:
-                driver.find_element(By.XPATH , '/html/body/div[2]/div/div/div[2]/div[1]/div[2]/ul/li[3]/a').click()
-            week = driver.find_element(By.XPATH , '/html/body/div[2]/div/div/div[2]/h4').text
-            schedule = driver.find_element(By.XPATH , '/html/body/div[2]/div/div/div[2]/div[3]/table')
-            rows = schedule.find_elements(By.TAG_NAME, 'tr')
-        except Exception as e:
-            print(e)
-            return ("Вы ввели неправильные данные при регистрации. Свои данные вы можете просмотреть командой /profile , или пройти повторную регестрацию коммандой /registration" , False) if not forFriend else ("Вы ввели неправильные данные при регистрации друга!\nПопробуйте добавить его заново во вкладке «Друзья»" , False)
-
-
-        #Сортировка данных
-        data = []
-        for row in rows:
-            cells = row.find_elements(By.TAG_NAME, 'td')
-            if cells:
-                cell_texts = [cell.text for cell in cells]
-                data.append(cell_texts)
-        now = datetime.datetime.now()
-
-        #Форматирование инфы
-        data = checkForHolydays(data)
-        if allweek:
+                updateUserCourse(id, info.course)
+            except Exception:
+                LOGGER.warning("Не удалось сохранить актуальный курс", exc_info=True)
+            course = info.course
+        if (
+            friend_owner_id is not None
+            and friend_index is not None
+            and course != info.course
+        ):
             try:
-                return get_schedule_week(title= week , schedule_data=data)
-            except Exception as e :
-                print(e)
-                return f"К сожалению , сейчас невозможно получить информацию с сайта ТПУ😰\nЭта ошибка обычно единичная и больше не повторяется , попробуйте еще раз!", False
-        dataspec = getSpecificDay(data , day_index)
-        if True:
-            if wId:
-                dataspec = get_pairs_without_deleted(id , dataspec)
-        count = 0
-        to_return = '' + "Специальность : " + speciality + '.'  + '\n' + daysOfWeek[day_index] + '\n'
-        text = ''
-        for i in range(len(dataspec)):
-            count += 1
-            time = dataspec[i][0]
-            subj = dataspec[i][1]
+                updateFriendCourse(friend_owner_id, friend_index, info.course)
+            except Exception:
+                LOGGER.warning("Не удалось сохранить курс друга", exc_info=True)
+            course = info.course
 
-            if isNextPairs(i , dataspec) and subj == '' and isBackPairs(i , dataspec):
-                text += f'{count}.{time.replace('\n' , '-')} - Окно' + '\n'
-            elif subj == '':
-                text += '\n'
-            else:
-                text += f'{count}. {time.replace('\n' , '-')} - {subj}' + '\n'
+        today = datetime.date.today()
+        monday = today - datetime.timedelta(days=today.weekday())
+        week_monday = monday + datetime.timedelta(days=7 if next_week else 0)
 
-            text += '\n'
-        if 'нерабочий праздничный день' in text.lower():
-                text = 'Нерабочий праздничный день!\nОтдыхай😴'
-        to_return += text
-
-        driver.quit()
-        sleep(0.1)
-        kill_chrome_processes()
         if raw:
-            return data , True
-        return to_return , True
+            week = client.get_week(info.group_id, week_monday)
+            return week_to_rows(week), True
 
-    except Exception as e:
-        print(e)
-        try:
-            driver.quit()
-            kill_chrome_processes()
-            print(e)
-        except:
-            pass
-        try:
-            e = str(e).split('\n')[0]
-        except: 
-            pass
-        return f'Скорее всего произошла независящая от вас ошибка , вы можете написать автору и уточнить это. (Ошибка - {e})' , False
+        if allweek:
+            week = client.get_week(info.group_id, week_monday)
+            return (
+                get_schedule_week(week.title, week_to_image_rows(week)),
+                True,
+            )
 
-if __name__ == "__main__":
-    pass
+        target = _target_date(day_index, next_week)
+        day = client.get_day(info.group_id, target)
+        deleted = _deleted_names(id) if wId and id is not None else None
+        text = format_day(day, info.speciality or info.group, deleted)
+        return text, True
+
+    except GroupNotFoundError as exc:
+        LOGGER.warning("Группа не найдена: %s", exc)
+        return (INVALID_FRIEND_MESSAGE if forFriend else INVALID_USER_MESSAGE), False
+    except ScheduleUnavailableError as exc:
+        LOGGER.warning("Сайт расписания недоступен: %s", exc)
+        return UNAVAILABLE_MESSAGE, False
+    except TpuScheduleError as exc:
+        LOGGER.warning("Ошибка расписания ТПУ: %s", exc)
+        return UNAVAILABLE_MESSAGE, False
+    except Exception as exc:  # noqa: BLE001 - бот не должен падать от одного запроса
+        LOGGER.exception("Непредвиденная ошибка получения расписания")
+        return (
+            "Скорее всего произошла независящая от вас ошибка , "
+            f"вы можете написать автору и уточнить это. (Ошибка - {exc})",
+            False,
+        )
+
+
+__all__ = [
+    "DAYS_OF_WEEK",
+    "GRADUATED_GROUP_MESSAGE",
+    "format_day",
+    "get_schedule_week",
+    "sync_all_courses",
+    "week_to_rows",
+    "webside",
+]
