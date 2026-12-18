@@ -70,6 +70,9 @@ LOGGER = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
 LOG_PATH = BASE_DIR / "log.txt"
+_NETWORK_LOG_LOCK = threading.Lock()
+_last_network_log_at = 0.0
+_NETWORK_LOG_INTERVAL = 300.0
 DONATE_LINK = "https://dalink.to/medisssa"
 CHECK_FREQUENCY = 10
 WEEKDAYS_RU_MENU = list(WEEKDAYS_RU[:6])
@@ -163,13 +166,47 @@ def save_log(ex: Any, user_id: int | str | None = None) -> None:
         LOGGER.exception("Не удалось записать лог")
 
 
+def _is_network_error(exc: Any) -> bool:
+    if isinstance(exc, requests.exceptions.RequestException):
+        return True
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    if isinstance(exc, BaseException):
+        text = str(exc).lower()
+        return any(
+            token in text
+            for token in (
+                "read timed out",
+                "connect timeout",
+                "connection reset",
+                "connection aborted",
+                "temporary failure in name resolution",
+                "max retries exceeded",
+            )
+        )
+    return False
+
+
 def send_to_logger(
     ex: Any,
     id: int | str | None = 0,
     isntanexeption: bool = False,
     justInfo: bool = False,
 ) -> None:
+    global _last_network_log_at
+
     try:
+        if _is_network_error(ex):
+            now = time.monotonic()
+            with _NETWORK_LOG_LOCK:
+                if now - _last_network_log_at < _NETWORK_LOG_INTERVAL:
+                    return
+                _last_network_log_at = now
+            message = f"Сетевая ошибка Telegram: {ex}"
+            save_log(message, id)
+            LOGGER.warning("%s", message)
+            return
+
         if justInfo:
             message = f"{id}\n{ex}" if id else str(ex)
         else:
@@ -191,8 +228,10 @@ def send_to_logger(
         if LOG_GROUP is not None:
             try:
                 bot.send_message(LOG_GROUP, str(message))
-            except Exception:
-                LOGGER.exception("Не удалось отправить сообщение в лог-группу")
+            except Exception as exc:
+                LOGGER.warning(
+                    "Не удалось отправить сообщение в лог-группу: %s", exc
+                )
     except Exception:
         LOGGER.exception("Ошибка в send_to_logger")
 
@@ -1611,17 +1650,21 @@ def telegramSide() -> None:
                 ),
             )
 
+    retry_delay = 5
     while True:
         try:
             bot.polling(
                 none_stop=True,
                 interval=0,
-                timeout=100,
+                timeout=30,
+                long_polling_timeout=20,
                 skip_pending=True,
             )
+            retry_delay = 5
         except Exception as exc:
             send_to_logger(exc)
-            time.sleep(5)
+            time.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 60)
 
 
 def distributionSide() -> None:
@@ -1676,6 +1719,8 @@ def distributionSide() -> None:
                             ]
                         )
                         recipients = [user[0] for user in user_rows]
+                        sent_recipients: list[int] = []
+                        network_failed = False
                         for user_id in recipients:
                             try:
                                 bot.send_message(
@@ -1685,18 +1730,33 @@ def distributionSide() -> None:
                                     reply_markup=markup,
                                 )
                                 record_event("daily_sent", user_id, today)
+                                sent_recipients.append(user_id)
                             except ApiTelegramException as exc:
                                 if getattr(exc, "error_code", None) == 403:
                                     deleteUser(user_id)
+                                elif _is_network_error(exc):
+                                    send_to_logger(exc, user_id)
+                                    network_failed = True
+                                    break
                                 else:
                                     send_to_logger(exc, user_id)
                             except Exception as exc:
                                 send_to_logger(exc, user_id)
+                                if _is_network_error(exc):
+                                    network_failed = True
+                                    break
                         send_to_logger(
                             f"Отправленно расписание для {school} , "
-                            f"{actual_course} курс , группа {group}: {recipients}",
+                            f"{actual_course} курс , группа {group}: "
+                            f"{sent_recipients}"
+                            + (" (остановлено из-за сетевой ошибки)" if network_failed else ""),
                             justInfo=True,
                         )
+                        if network_failed:
+                            LOGGER.warning(
+                                "Рассылка остановлена из-за сетевой ошибки"
+                            )
+                            break
             time.sleep(60 * CHECK_FREQUENCY)
         except Exception as exc:
             send_to_logger(exc)
@@ -1769,6 +1829,7 @@ def _broadcast_message(args: argparse.Namespace) -> None:
     sent = 0
     blocked = 0
     failed = 0
+    network_failed = False
     delay = max(0.0, float(args.delay))
     total = len(users)
     print(f"Отправка оповещения: {total} получателей ({mode}).")
@@ -1781,12 +1842,20 @@ def _broadcast_message(args: argparse.Namespace) -> None:
         except ApiTelegramException as exc:
             if getattr(exc, "error_code", None) == 403:
                 blocked += 1
+            elif _is_network_error(exc):
+                failed += 1
+                send_to_logger(exc, user_id)
+                network_failed = True
+                break
             else:
                 failed += 1
                 send_to_logger(exc, user_id)
         except Exception as exc:
             failed += 1
             send_to_logger(exc, user_id)
+            if _is_network_error(exc):
+                network_failed = True
+                break
 
         if delay:
             time.sleep(delay)
@@ -1796,6 +1865,7 @@ def _broadcast_message(args: argparse.Namespace) -> None:
     print(
         f"Готово: отправлено {sent}, заблокировали бота {blocked}, "
         f"ошибок {failed}."
+        + (" Отправка остановлена из-за сетевой ошибки." if network_failed else "")
     )
 
 
