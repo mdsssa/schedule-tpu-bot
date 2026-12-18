@@ -1346,6 +1346,20 @@ def telegramSide() -> None:
                     ),
                 )
             elif data == "donate_req":
+                username = getattr(call.from_user, "username", None)
+                first_name = getattr(call.from_user, "first_name", None) or ""
+                user_label = (
+                    f"@{username}"
+                    if username
+                    else first_name
+                    if first_name
+                    else "без имени"
+                )
+                send_to_logger(
+                    f"💰 {user_label} (id: {call.from_user.id}) "
+                    "открыл вкладку доната",
+                    justInfo=True,
+                )
                 _send_donate(call, chat_id)
             elif data in ("adminMenu", "admin_stats"):
                 _send_admin_panel(chat_id)
